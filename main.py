@@ -14,7 +14,6 @@ from pydantic import BaseModel
 # ── Config ──────────────────────────────────────────────────────────────────
 BASE = os.path.dirname(os.path.abspath(__file__))
 
-# Buckets are NOT versioned — no /main/ in the resolve path.
 HF_BUCKET_BASE = os.environ.get(
     "ICMR_HF_BUCKET_BASE",
     "https://huggingface.co/buckets/Zadosint556/Inddatainonefile-bucket/resolve",
@@ -25,17 +24,19 @@ PARALLELISM = int(os.environ.get("ICMR_PARALLEL", "2"))
 THREADS_PER_CONN = int(os.environ.get("ICMR_THREADS_PER_CONN", "2"))
 DUPLICATE_CAP = 2
 
-SEARCH_FIELDS = [
-    "name", "fathersName", "phoneNumber", "aadharNumber", "otherNumber",
-    "address", "district", "pincode", "state", "town", "source",
-]
-NUMBER_FIELDS = ["phoneNumber", "aadharNumber", "otherNumber"]
+# Actual columns will be discovered from the parquet at startup.
+# Fallback guesses if discovery fails:
+FALLBACK_COLUMNS = ["name", "fname", "mobile"]
+
+NUMBER_FIELDS = ["mobile", "aadharNumber", "otherNumber", "phoneNumber"]
 
 # ── DuckDB Connection Pool ──────────────────────────────────────────────────
 _conns: list[duckdb.DuckDBPyConnection] = []
 _conns_lock = threading.Lock()
 _thread_local = threading.local()
 pool = ThreadPoolExecutor(max_workers=PARALLELISM, thread_name_prefix="duck")
+
+_COLUMNS: list[str] = list(FALLBACK_COLUMNS)
 
 
 def _new_conn() -> duckdb.DuckDBPyConnection:
@@ -69,13 +70,27 @@ def _get_conn() -> duckdb.DuckDBPyConnection:
     return _conns[ident]
 
 
+def _discover_columns() -> list[str]:
+    global _COLUMNS
+    try:
+        con = _get_conn()
+        rows = con.execute(f"DESCRIBE SELECT * FROM read_parquet('{DATA_FILE}')").fetchall()
+        cols = [r[0] for r in rows]
+        if cols:
+            _COLUMNS = cols
+        return _COLUMNS
+    except Exception as e:
+        print(f"[discover] failed: {e}")
+        return _COLUMNS
+
+
 # ── Dedup & Connected Records ───────────────────────────────────────────────
 def _person_key(row: dict) -> tuple:
-    ph = (row.get("phoneNumber") or "").strip()
-    ad = (row.get("aadharNumber") or "").strip()
-    if ph or ad:
-        return (ph, ad)
-    return (row.get("name") or "").strip(), (row.get("fathersName") or "").strip()
+    for f in NUMBER_FIELDS:
+        v = str(row.get(f) or "").strip()
+        if v:
+            return (f, v)
+    return (str(row.get("name") or "").strip(), str(row.get("fname") or "").strip())
 
 
 def _connected_numbers(row: dict) -> list[dict]:
@@ -108,8 +123,8 @@ def _cap_duplicates(rows: list[dict]) -> list[dict]:
 
 # ── Search Logic ────────────────────────────────────────────────────────────
 def _run_field_search(field: str, value: str, mode: str, limit: int) -> dict:
-    if field not in SEARCH_FIELDS:
-        raise ValueError(f"Unknown field: {field}")
+    if field not in _COLUMNS:
+        return {"field": field, "value": value, "mode": mode, "count": 0, "results": []}
     v = value.replace("'", "''")
 
     if mode == "exact":
@@ -124,12 +139,8 @@ def _run_field_search(field: str, value: str, mode: str, limit: int) -> dict:
         raise ValueError(f"Unknown mode: {mode}")
 
     con = _get_conn()
-    try:
-        rows = con.execute(sql).fetchall()
-        cols = [d[0] for d in con.description]
-    except duckdb.CatalogException:
-        return {"field": field, "value": value, "mode": mode, "count": 0, "results": []}
-
+    rows = con.execute(sql).fetchall()
+    cols = [d[0] for d in con.description]
     results = _cap_duplicates([dict(zip(cols, r)) for r in rows])[:limit]
     return {"field": field, "value": value, "mode": mode, "count": len(results), "results": results}
 
@@ -140,7 +151,9 @@ def _unified_search(q: str, limit: int = 10) -> dict:
         return {"query": q, "searched_fields": [], "count": 0, "results": []}
 
     all_rows, searched = [], []
-    for field in ("phoneNumber", "aadharNumber"):
+    for field in NUMBER_FIELDS:
+        if field not in _COLUMNS:
+            continue
         r = _run_field_search(field, q, "exact", limit)
         if r["results"]:
             all_rows.extend(r["results"])
@@ -174,7 +187,7 @@ def root():
     return {
         "app": "ICMR + HITEK Search API",
         "data_file": DATA_FILE,
-        "columns": SEARCH_FIELDS,
+        "columns": _COLUMNS,
         "docs": "/docs",
         "developer": "@maybealive | @techno_telex",
     }
@@ -182,12 +195,12 @@ def root():
 
 @fastapi_app.get("/health")
 def health():
-    return {"status": "ok", "data_file": DATA_FILE}
+    return {"status": "ok", "data_file": DATA_FILE, "columns": _COLUMNS}
 
 
 @fastapi_app.get("/debug")
 def debug():
-    out = {"data_file": DATA_FILE}
+    out = {"data_file": DATA_FILE, "columns": _COLUMNS}
     try:
         con = _get_conn()
         out["conn"] = "ok"
@@ -196,10 +209,17 @@ def debug():
         return out
     try:
         out["schema"] = con.execute(
-            f"DESCRIBE SELECT * FROM read_parquet('{DATA_FILE}') LIMIT 1"
+            f"DESCRIBE SELECT * FROM read_parquet('{DATA_FILE}')"
         ).fetchall()
     except Exception as e:
         out["schema_error"] = repr(e)
+    try:
+        out["sample"] = con.execute(
+            f"SELECT * FROM read_parquet('{DATA_FILE}') LIMIT 1"
+        ).fetchall()
+        out["sample_columns"] = [d[0] for d in con.description]
+    except Exception as e:
+        out["sample_error"] = repr(e)
     return out
 
 
@@ -235,7 +255,7 @@ async def search_parallel(req: BatchRequest):
     tasks = [
         loop.run_in_executor(
             pool, _run_field_search,
-            item.get("field", "phoneNumber"),
+            item.get("field", "mobile"),
             item.get("value", ""),
             item.get("mode", "exact"),
             max(1, min(int(item.get("limit", req.limit)), 1000)),
@@ -271,6 +291,8 @@ async def startup_event():
         loop = asyncio.get_running_loop()
         await loop.run_in_executor(pool, lambda: _get_conn().execute("SELECT 1").fetchall())
         print("[startup] DuckDB connection warmed")
+        cols = await loop.run_in_executor(pool, _discover_columns)
+        print(f"[startup] columns: {cols}")
     except Exception as e:
         print(f"[startup] warmup failed: {e}")
     asyncio.create_task(pinger())
@@ -279,7 +301,7 @@ async def startup_event():
 # ── Gradio UI ───────────────────────────────────────────────────────────────
 def format_result(row: dict) -> str:
     lines = []
-    for field in SEARCH_FIELDS:
+    for field in _COLUMNS:
         val = row.get(field, "")
         if val:
             lines.append(f"**{field}:** {val}")
@@ -318,7 +340,7 @@ def build_ui():
             with gr.Column(scale=3):
                 query_input = gr.Textbox(
                     label="Search Query",
-                    placeholder="Phone number, Aadhaar, ya name daalo...",
+                    placeholder="Phone number, aadhar, ya name daalo...",
                     lines=1,
                 )
             with gr.Column(scale=1):
