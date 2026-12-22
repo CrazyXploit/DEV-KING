@@ -24,11 +24,18 @@ PARALLELISM = int(os.environ.get("ICMR_PARALLEL", "2"))
 THREADS_PER_CONN = int(os.environ.get("ICMR_THREADS_PER_CONN", "2"))
 DUPLICATE_CAP = 2
 
-# Actual columns will be discovered from the parquet at startup.
-# Fallback guesses if discovery fails:
-FALLBACK_COLUMNS = ["name", "fname", "mobile"]
+# Real schema from the bucket
+REAL_COLUMNS = ["mobile", "name", "fname", "address", "alt", "circle", "id", "email"]
 
-NUMBER_FIELDS = ["mobile", "aadharNumber", "otherNumber", "phoneNumber"]
+# Derived columns we expose from `address` (bang-delimited):
+#   address = house!street!area!city!state!pincode
+DERIVED_COLUMNS = ["state", "pincode", "city"]
+
+# Searchable fields: real + derived
+SEARCH_FIELDS = REAL_COLUMNS + DERIVED_COLUMNS
+
+# Number-like fields (used for exact number search + dedup)
+NUMBER_FIELDS = ["mobile", "alt"]
 
 # ── DuckDB Connection Pool ──────────────────────────────────────────────────
 _conns: list[duckdb.DuckDBPyConnection] = []
@@ -36,7 +43,7 @@ _conns_lock = threading.Lock()
 _thread_local = threading.local()
 pool = ThreadPoolExecutor(max_workers=PARALLELISM, thread_name_prefix="duck")
 
-_COLUMNS: list[str] = list(FALLBACK_COLUMNS)
+_COLUMNS: list[str] = list(REAL_COLUMNS)
 
 
 def _new_conn() -> duckdb.DuckDBPyConnection:
@@ -49,7 +56,23 @@ def _new_conn() -> duckdb.DuckDBPyConnection:
     con.execute("SET http_keep_alive=true")
     con.execute("SET enable_http_metadata_cache=true")
     con.execute(f"SET threads = {THREADS_PER_CONN}")
-    con.execute(f"CREATE OR REPLACE VIEW people AS SELECT * FROM read_parquet('{DATA_FILE}')")
+    # The view exposes derived address fields via SQL
+    con.execute(f"""
+        CREATE OR REPLACE VIEW people AS
+        SELECT
+            mobile,
+            name,
+            fname,
+            address,
+            alt,
+            circle,
+            id,
+            email,
+            TRY_CAST(split_part(address, '!', 5) AS VARCHAR) AS state,
+            TRY_CAST(split_part(address, '!', 6) AS VARCHAR) AS pincode,
+            TRY_CAST(split_part(address, '!', 4) AS VARCHAR) AS city
+        FROM read_parquet('{DATA_FILE}')
+    """)
     return con
 
 
@@ -123,8 +146,8 @@ def _cap_duplicates(rows: list[dict]) -> list[dict]:
 
 # ── Search Logic ────────────────────────────────────────────────────────────
 def _run_field_search(field: str, value: str, mode: str, limit: int) -> dict:
-    if field not in _COLUMNS:
-        return {"field": field, "value": value, "mode": mode, "count": 0, "results": []}
+    if field not in SEARCH_FIELDS:
+        raise ValueError(f"Unknown field: {field}")
     v = value.replace("'", "''")
 
     if mode == "exact":
@@ -147,18 +170,29 @@ def _run_field_search(field: str, value: str, mode: str, limit: int) -> dict:
 
 def _unified_search(q: str, limit: int = 10) -> dict:
     q = q.strip()
-    if not (q.isdigit() and len(q) >= 8):
+    if not q:
         return {"query": q, "searched_fields": [], "count": 0, "results": []}
 
+    is_num = q.isdigit() and len(q) >= 10
     all_rows, searched = [], []
-    for field in NUMBER_FIELDS:
-        if field not in _COLUMNS:
-            continue
-        r = _run_field_search(field, q, "exact", limit)
-        if r["results"]:
-            all_rows.extend(r["results"])
-            searched.append(field)
-            break
+
+    if is_num:
+        for field in NUMBER_FIELDS:
+            r = _run_field_search(field, q, "exact", limit)
+            if r["results"]:
+                all_rows.extend(r["results"])
+                searched.append(field)
+                if len(all_rows) >= limit:
+                    break
+    else:
+        # Name search — partial, on name and fname
+        for field in ("name", "fname"):
+            r = _run_field_search(field, q, "contains", limit)
+            if r["results"]:
+                all_rows.extend(r["results"])
+                searched.append(field)
+                if len(all_rows) >= limit:
+                    break
 
     all_rows = _cap_duplicates(all_rows)[:limit]
     return {"query": q, "searched_fields": searched, "count": len(all_rows), "results": all_rows}
@@ -188,6 +222,7 @@ def root():
         "app": "ICMR + HITEK Search API",
         "data_file": DATA_FILE,
         "columns": _COLUMNS,
+        "derived_columns": DERIVED_COLUMNS,
         "docs": "/docs",
         "developer": "@maybealive | @techno_telex",
     }
@@ -200,7 +235,7 @@ def health():
 
 @fastapi_app.get("/debug")
 def debug():
-    out = {"data_file": DATA_FILE, "columns": _COLUMNS}
+    out = {"data_file": DATA_FILE, "columns": _COLUMNS, "derived": DERIVED_COLUMNS}
     try:
         con = _get_conn()
         out["conn"] = "ok"
@@ -208,15 +243,11 @@ def debug():
         out["conn_error"] = repr(e)
         return out
     try:
-        out["schema"] = con.execute(
-            f"DESCRIBE SELECT * FROM read_parquet('{DATA_FILE}')"
-        ).fetchall()
+        out["schema"] = con.execute(f"DESCRIBE SELECT * FROM people").fetchall()
     except Exception as e:
         out["schema_error"] = repr(e)
     try:
-        out["sample"] = con.execute(
-            f"SELECT * FROM read_parquet('{DATA_FILE}') LIMIT 1"
-        ).fetchall()
+        out["sample"] = con.execute("SELECT * FROM people LIMIT 1").fetchall()
         out["sample_columns"] = [d[0] for d in con.description]
     except Exception as e:
         out["sample_error"] = repr(e)
@@ -301,7 +332,7 @@ async def startup_event():
 # ── Gradio UI ───────────────────────────────────────────────────────────────
 def format_result(row: dict) -> str:
     lines = []
-    for field in _COLUMNS:
+    for field in SEARCH_FIELDS:
         val = row.get(field, "")
         if val:
             lines.append(f"**{field}:** {val}")
@@ -314,7 +345,7 @@ def format_result(row: dict) -> str:
 
 def search_ui(query: str, limit: int) -> str:
     if not query or not query.strip():
-        return "⚠️ Kuch toh search karo — phone, aadhar, ya name daalo."
+        return "⚠️ Kuch toh search karo — phone, name, ya address daalo."
     q = query.strip()
     try:
         data = _unified_search(q, int(limit))
@@ -324,7 +355,7 @@ def search_ui(query: str, limit: int) -> str:
     count, results = data["count"], data["results"]
     searched = ", ".join(data.get("searched_fields", []))
     if not results:
-        return f"🔍 **Query:** `{q}`\n**Searched:** {searched}\n\n❌ **No data found** for this number."
+        return f"🔍 **Query:** `{q}`\n**Searched:** {searched}\n\n❌ **No data found**."
 
     header = f"🔍 **Query:** `{q}`  |  **Found:** {count} results  |  **Searched:** {searched}\n\n---\n\n"
     parts = [f"### Result {i}\n{format_result(row)}" for i, row in enumerate(results, 1)]
@@ -334,13 +365,13 @@ def search_ui(query: str, limit: int) -> str:
 def build_ui():
     with gr.Blocks(title="ICMR Search API") as demo:
         gr.Markdown("# 🔍 ICMR + HITEK Search API", elem_classes="main-title")
-        gr.Markdown("Search **2.5 billion records** — phone, Aadhaar, name, address & more", elem_classes="subtitle")
+        gr.Markdown("Search records — mobile, name, alternate, address fields", elem_classes="subtitle")
 
         with gr.Row():
             with gr.Column(scale=3):
                 query_input = gr.Textbox(
                     label="Search Query",
-                    placeholder="Phone number, aadhar, ya name daalo...",
+                    placeholder="Mobile number (10 digit) or name daalo...",
                     lines=1,
                 )
             with gr.Column(scale=1):
@@ -356,11 +387,14 @@ def build_ui():
         with gr.Accordion("📡 API Info", open=False):
             gr.Markdown(f"""
 **Endpoints** (via FastAPI):
-- `GET /search?q=<number>` — Phone/Aadhar search
-- `GET /search?mobile=<number>` — Phone search (alias)
+- `GET /search?q=<number or name>` — Unified search
+- `GET /search?q=<value>&field=mobile&mode=exact` — Field-specific
+- `GET /search?q=<part>&field=name&mode=contains` — Partial name
 - `GET /health` — Health check
-- `GET /debug` — Connection + schema diagnostic
+- `GET /debug` — Schema diagnostic
 - `GET /docs` — Swagger UI
+
+**Columns:** {', '.join(SEARCH_FIELDS)}
 
 **Data file:** `{DATA_FILE}`
 
