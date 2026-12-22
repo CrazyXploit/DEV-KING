@@ -8,7 +8,7 @@ from typing import Any
 import duckdb
 import gradio as gr
 import httpx
-from fastapi import FastAPI, HTTPException, Query, Response
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from pydantic import BaseModel
 
 # ── Config ──────────────────────────────────────────────────────────────────
@@ -155,6 +155,15 @@ def _unified_search(q: str, limit: int = 10) -> dict:
 fastapi_app = FastAPI(title="ICMR + HITEK Search API")
 
 
+@fastapi_app.exception_handler(Exception)
+async def unhandled_exception(request: Request, exc: Exception):
+    return Response(
+        content=json.dumps({"error": repr(exc)}, indent=2),
+        status_code=500,
+        media_type="application/json",
+    )
+
+
 class BatchRequest(BaseModel):
     queries: list[dict[str, Any]]
     limit: int = 10
@@ -174,6 +183,24 @@ def root():
 @fastapi_app.get("/health")
 def health():
     return {"status": "ok", "data_file": DATA_FILE}
+
+
+@fastapi_app.get("/debug")
+def debug():
+    out = {"data_file": DATA_FILE}
+    try:
+        con = _get_conn()
+        out["conn"] = "ok"
+    except Exception as e:
+        out["conn_error"] = repr(e)
+        return out
+    try:
+        out["schema"] = con.execute(
+            f"DESCRIBE SELECT * FROM read_parquet('{DATA_FILE}') LIMIT 1"
+        ).fetchall()
+    except Exception as e:
+        out["schema_error"] = repr(e)
+    return out
 
 
 @fastapi_app.get("/search")
@@ -310,6 +337,7 @@ def build_ui():
 - `GET /search?q=<number>` — Phone/Aadhar search
 - `GET /search?mobile=<number>` — Phone search (alias)
 - `GET /health` — Health check
+- `GET /debug` — Connection + schema diagnostic
 - `GET /docs` — Swagger UI
 
 **Data file:** `{DATA_FILE}`
