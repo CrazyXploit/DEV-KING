@@ -347,12 +347,12 @@ def build_ui():
             """)
 
         gr.Markdown(
-            "---\n"
-            "<div class='footer'>"
-            "👨‍💻 **Developer:** @maybealive  |  📢 **VPS:** @techno_telex
-            "</div>",
-            elem_classes="footer"
-        )
+    "---\n"
+    "<div class='footer'>"
+    "👨‍💻 **Developer:** @maybealive  |  📢 **VPS:** @techno_telex"
+    "</div>",
+    elem_classes="footer"
+)
 
     return demo
 
