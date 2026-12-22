@@ -14,10 +14,10 @@ from pydantic import BaseModel
 # ── Config ──────────────────────────────────────────────────────────────────
 BASE = os.path.dirname(os.path.abspath(__file__))
 
-# New bucket: one 93 GB parquet file, not 14 index shards
+# Buckets are NOT versioned — no /main/ in the resolve path.
 HF_BUCKET_BASE = os.environ.get(
     "ICMR_HF_BUCKET_BASE",
-    "https://huggingface.co/buckets/Zadosint556/Inddatainonefile-bucket/resolve/main",
+    "https://huggingface.co/buckets/Zadosint556/Inddatainonefile-bucket/resolve",
 ).rstrip("/")
 DATA_FILE = os.environ.get("ICMR_DATA_FILE", f"{HF_BUCKET_BASE}/users_data.parquet")
 
@@ -40,18 +40,14 @@ pool = ThreadPoolExecutor(max_workers=PARALLELISM, thread_name_prefix="duck")
 
 def _new_conn() -> duckdb.DuckDBPyConnection:
     con = duckdb.connect()
-    # Vercel fix: home & extension dirs in /tmp
     con.execute("SET home_directory='/tmp'")
     con.execute("SET extension_directory='/tmp/duckdb_extensions'")
     con.execute("INSTALL parquet; LOAD parquet;")
     con.execute("INSTALL httpfs; LOAD httpfs;")
-    # Big-file HTTP tuning — without these a 93 GB remote read stalls
     con.execute("SET http_timeout=300000")
     con.execute("SET http_keep_alive=true")
     con.execute("SET enable_http_metadata_cache=true")
     con.execute(f"SET threads = {THREADS_PER_CONN}")
-
-    # Single remote table view. Pushdown does the heavy lifting.
     con.execute(f"CREATE OR REPLACE VIEW people AS SELECT * FROM read_parquet('{DATA_FILE}')")
     return con
 
@@ -116,13 +112,8 @@ def _run_field_search(field: str, value: str, mode: str, limit: int) -> dict:
         raise ValueError(f"Unknown field: {field}")
     v = value.replace("'", "''")
 
-    # Single-file mode: every field goes through the same `people` view.
-    # Filter pushdown + LIMIT keeps remote scan bounded.
     if mode == "exact":
-        sql = (
-            f"SELECT * FROM people WHERE {field} = '{v}' "
-            f"LIMIT {limit * DUPLICATE_CAP + 20}"
-        )
+        sql = f"SELECT * FROM people WHERE {field} = '{v}' LIMIT {limit * DUPLICATE_CAP + 20}"
     elif mode == "contains":
         v2 = v.replace("%", r"\%").replace("_", r"\_")
         sql = (
@@ -133,23 +124,22 @@ def _run_field_search(field: str, value: str, mode: str, limit: int) -> dict:
         raise ValueError(f"Unknown mode: {mode}")
 
     con = _get_conn()
-    rows = con.execute(sql).fetchall()
-    cols = [d[0] for d in con.description]
+    try:
+        rows = con.execute(sql).fetchall()
+        cols = [d[0] for d in con.description]
+    except duckdb.CatalogException:
+        return {"field": field, "value": value, "mode": mode, "count": 0, "results": []}
+
     results = _cap_duplicates([dict(zip(cols, r)) for r in rows])[:limit]
     return {"field": field, "value": value, "mode": mode, "count": len(results), "results": results}
 
 
 def _unified_search(q: str, limit: int = 10) -> dict:
     q = q.strip()
-    is_num = q.isdigit() and len(q) >= 8
-
-    if not is_num:
+    if not (q.isdigit() and len(q) >= 8):
         return {"query": q, "searched_fields": [], "count": 0, "results": []}
 
-    all_rows = []
-    searched = []
-
-    # Try phone first, then aadhar — same monolith, different column
+    all_rows, searched = [], []
     for field in ("phoneNumber", "aadharNumber"):
         r = _run_field_search(field, q, "exact", limit)
         if r["results"]:
@@ -158,10 +148,7 @@ def _unified_search(q: str, limit: int = 10) -> dict:
             break
 
     all_rows = _cap_duplicates(all_rows)[:limit]
-    return {
-        "query": q, "searched_fields": searched,
-        "count": len(all_rows), "results": all_rows,
-    }
+    return {"query": q, "searched_fields": searched, "count": len(all_rows), "results": all_rows}
 
 
 # ── FastAPI ─────────────────────────────────────────────────────────────────
@@ -180,7 +167,7 @@ def root():
         "data_file": DATA_FILE,
         "columns": SEARCH_FIELDS,
         "docs": "/docs",
-        "developer": "@kzr0x | channel @api_wallah",
+        "developer": "@maybealive | @techno_telex",
     }
 
 
@@ -206,8 +193,7 @@ async def search(
         data = await loop.run_in_executor(pool, _run_field_search, field, q_val, mode, limit)
     else:
         data = await loop.run_in_executor(pool, _unified_search, q_val, limit)
-    result = {"success": bool(data["count"]), **data, "number": q_val,
-              "total": data["count"]}
+    result = {"success": bool(data["count"]), **data, "number": q_val, "total": data["count"]}
     content = json.dumps(result, indent=2 if pretty else None, ensure_ascii=False)
     return Response(content=content, media_type="application/json")
 
@@ -220,31 +206,33 @@ async def search_parallel(req: BatchRequest):
         raise HTTPException(400, "max 50 queries per batch")
     loop = asyncio.get_running_loop()
     tasks = [
-        loop.run_in_executor(pool, _run_field_search,
-                             item.get("field", "phoneNumber"),
-                             item.get("value", ""),
-                             item.get("mode", "exact"),
-                             int(item.get("limit", req.limit)))
+        loop.run_in_executor(
+            pool, _run_field_search,
+            item.get("field", "phoneNumber"),
+            item.get("value", ""),
+            item.get("mode", "exact"),
+            max(1, min(int(item.get("limit", req.limit)), 1000)),
+        )
         for item in req.queries
     ]
     results = await asyncio.gather(*tasks)
-    return Response(content=json.dumps({"searches": len(req.queries), "results": list(results)},
-                                       indent=2, ensure_ascii=False),
-                    media_type="application/json")
+    return Response(
+        content=json.dumps({"searches": len(req.queries), "results": list(results)},
+                           indent=2, ensure_ascii=False),
+        media_type="application/json",
+    )
 
 
-# ── Pinger (keeps app alive) ──────────────────────────────────────────────
+# ── Pinger ──────────────────────────────────────────────────────────────────
 async def pinger():
-    port = os.getenv("PORT", "7860")
+    port = os.getenv("PORT", "8000")
     url = f"http://localhost:{port}/health"
     async with httpx.AsyncClient(timeout=10) as client:
         while True:
             await asyncio.sleep(120)
             try:
                 resp = await client.get(url)
-                if resp.status_code == 200:
-                    print(f"[Pinger] OK at {asyncio.get_event_loop().time()}")
-                else:
+                if resp.status_code != 200:
                     print(f"[Pinger] Unexpected status: {resp.status_code}")
             except Exception as e:
                 print(f"[Pinger] Error: {e}")
@@ -252,7 +240,6 @@ async def pinger():
 
 @fastapi_app.on_event("startup")
 async def startup_event():
-    # Warm the remote view so first search doesn't eat the cold-start
     try:
         loop = asyncio.get_running_loop()
         await loop.run_in_executor(pool, lambda: _get_conn().execute("SELECT 1").fetchall())
@@ -279,37 +266,24 @@ def format_result(row: dict) -> str:
 def search_ui(query: str, limit: int) -> str:
     if not query or not query.strip():
         return "⚠️ Kuch toh search karo — phone, aadhar, ya name daalo."
-
     q = query.strip()
     try:
         data = _unified_search(q, int(limit))
     except Exception as e:
         return f"❌ Error: {str(e)}"
 
-    count = data["count"]
-    results = data["results"]
+    count, results = data["count"], data["results"]
     searched = ", ".join(data.get("searched_fields", []))
-
     if not results:
         return f"🔍 **Query:** `{q}`\n**Searched:** {searched}\n\n❌ **No data found** for this number."
 
     header = f"🔍 **Query:** `{q}`  |  **Found:** {count} results  |  **Searched:** {searched}\n\n---\n\n"
-    parts = []
-    for i, row in enumerate(results, 1):
-        parts.append(f"### Result {i}\n{format_result(row)}")
+    parts = [f"### Result {i}\n{format_result(row)}" for i, row in enumerate(results, 1)]
     return header + "\n\n---\n\n".join(parts)
 
 
 def build_ui():
-    with gr.Blocks(
-        title="ICMR Search API",
-        theme=gr.themes.Soft(),
-        css="""
-        .main-title { text-align: center; margin-bottom: 0; }
-        .subtitle { text-align: center; color: #666; margin-top: 0; }
-        .footer { text-align: center; color: #888; margin-top: 20px; }
-        """
-    ) as demo:
+    with gr.Blocks(title="ICMR Search API") as demo:
         gr.Markdown("# 🔍 ICMR + HITEK Search API", elem_classes="main-title")
         gr.Markdown("Search **2.5 billion records** — phone, Aadhaar, name, address & more", elem_classes="subtitle")
 
@@ -321,10 +295,7 @@ def build_ui():
                     lines=1,
                 )
             with gr.Column(scale=1):
-                limit_slider = gr.Slider(
-                    minimum=1, maximum=50, value=10, step=1,
-                    label="Max Results",
-                )
+                limit_slider = gr.Slider(minimum=1, maximum=50, value=10, step=1, label="Max Results")
 
         search_btn = gr.Button("🔍 Search", variant="primary", size="lg")
         output = gr.Markdown(label="Results")
@@ -347,16 +318,15 @@ def build_ui():
             """)
 
         gr.Markdown(
-    "---\n"
-    "<div class='footer'>"
-    "👨‍💻 **Developer:** @maybealive  |  📢 **VPS:** @techno_telex"
-    "</div>",
-    elem_classes="footer"
-)
+            "---\n"
+            "<div class='footer'>"
+            "👨‍💻 **Developer:** @maybealive  |  📢 **VPS:** @techno_telex"
+            "</div>",
+            elem_classes="footer",
+        )
 
     return demo
 
 
-# ── Mount Gradio on FastAPI ─────────────────────────────────────────────────
 demo = build_ui()
 app = gr.mount_gradio_app(fastapi_app, demo, path="/")
